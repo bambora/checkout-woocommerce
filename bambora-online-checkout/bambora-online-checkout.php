@@ -4,13 +4,13 @@
  * Plugin Name: Worldline Online Checkout
  * Plugin URI: https://worldline.com/
  * Description: Worldline Online Checkout Payment Gateway for WooCommerce (prev. Bambora Online Checkout)
- * Version: 9.0.1
+ * Version: 9.1.0
  * Author: Bambora
  * Author URI: https://worldline.com/
  * Text Domain: bambora-online-checkout
  * Requires PHP: 8.2
  * WC requires at least: 8.0
- * WC tested up to: 11.3.0
+ * WC tested up to: 11.3.1
  *
  * License: GNU General Public License v3.0
  * License URI: http://www.gnu.org/licenses/gpl-3.0.html
@@ -39,7 +39,7 @@ function init_bambora_online_checkout() {
 	// phpcs:disable WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedConstantFound -- Existing constants that other code may use. Renaming them would break it.
 	define( 'BOC_LIB', __DIR__ . '/lib/' );
 	define( 'BOC_MODELS', __DIR__ . '/models/' );
-	define( 'BOC_VERSION', '9.0.1' );
+	define( 'BOC_VERSION', '9.1.0' );
 	// phpcs:enable WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedConstantFound
 
 	// Including Bambora files!
@@ -85,6 +85,10 @@ function init_bambora_online_checkout() {
 		 * Prefix for the transients used to cache responses from the Worldline API.
 		 */
 		const CACHE_PREFIX = 'boc_cache_';
+		/**
+		 * Seconds a callback waits for another callback for the same order to finish.
+		 */
+		const CALLBACK_LOCK_TIMEOUT = 15;
 
 		/**
 		 * Singleton instance.
@@ -92,6 +96,12 @@ function init_bambora_online_checkout() {
 		 * @var Bambora_Online_Checkout
 		 */
 		private static $instance;
+		/**
+		 * The orders whose callback lock is held by this request.
+		 *
+		 * @var array<int, bool>
+		 */
+		private $callback_locks = array();
 		/**
 		 * Merchant number.
 		 *
@@ -800,7 +810,7 @@ function init_bambora_online_checkout() {
 					Subscriptions are currently only supported for the default merchant number.
 					</br>
 					Note: Users with access to String Translation can read the Secret token and the MD5 key.
-					</br>	
+					</br>
                 </div>';
 			}
 
@@ -1598,10 +1608,19 @@ function init_bambora_online_checkout() {
 			$order         = null;
 			$transaction   = null;
 			$response_code = 400;
+			$lock_order_id = isset( $params['wcorderid'] ) && is_string( $params['wcorderid'] ) && ctype_digit( $params['wcorderid'] ) ? (int) $params['wcorderid'] : 0;
+			$locked        = null;
 			try {
+				// Callbacks for the same order are handled one at a time, ex. when Worldline sends the callback twice at the same time.
+				// The lock is taken before the order is loaded, so the order is read after the other callback has saved it.
+				$locked = $this->acquire_callback_lock( $lock_order_id );
+				if ( false === $locked ) {
+					throw new Exception( "Another callback for order {$lock_order_id} is still being processed. Worldline sends the callback again later." );
+				}
 				// Validate Callback Parameters, MD5 and Transaction.
-				$api_key = $this->get_api_key( Bambora_Online_Checkout_Helper::sanitize_array_item_by_key( $params, 'wcorderid' ) );
-				if ( Bambora_Online_Checkout_Helper::validate_bambora_online_checkout_callback( $params, $this->md5key, $api_key, $order, $transaction, $message ) ) {
+				$api_key     = $this->get_api_key( Bambora_Online_Checkout_Helper::sanitize_array_item_by_key( $params, 'wcorderid' ) );
+				$log_message = null;
+				if ( Bambora_Online_Checkout_Helper::validate_bambora_online_checkout_callback( $params, $this->md5key, $api_key, $order, $transaction, $message, $log_message ) ) {
 					// A paid payment request is closed at Worldline, so the order list must not keep showing the cached status.
 					// Only done after the validation, so unsigned callbacks cannot clear the cache.
 					$this->clear_payment_request_status_cache( $order );
@@ -1609,19 +1628,116 @@ function init_bambora_online_checkout() {
 					$message         = $this->process_bambora_online_checkout_callback( $order, $transaction, $subscription_id );
 					$response_code   = 200;
 				} else {
-					$error_message = $message;
+					$error_message = null === $log_message ? $message : $log_message;
 				}
 			} catch ( Throwable $e ) {
 				$message       = 'An internal error occured - see log for more information.';
 				$error_message = $e->getMessage();
 				$response_code = 500;
+			} finally {
+				if ( true === $locked ) {
+					$this->release_callback_lock( $lock_order_id );
+				}
 			}
 			if ( 200 !== $response_code ) {
-				$this->boc_log->add( "Callback failed - {$error_message} - GET params: ?" . http_build_query( $params ) );
+				// The hash is not written to the log.
+				$log_params = is_array( $params ) ? $params : array();
+				unset( $log_params['hash'] );
+				$this->boc_log->add( "Callback failed - {$error_message} - GET params: ?" . http_build_query( $log_params ) );
 			}
 			$header = 'X-EPay-System: ' . Bambora_Online_Checkout_Helper::get_module_header_info();
 			header( $header, true, $response_code );
 			die( esc_attr( $message ) );
+		}
+
+		/**
+		 * Get the name of the database lock for callbacks for an order.
+		 * The lock is shared by all databases on the MySQL server, so the database and the table prefix are part of the name.
+		 *
+		 * @param int $order_id - WC Order Id.
+		 * @return string
+		 */
+		protected function get_callback_lock_name( $order_id ) {
+			global $wpdb;
+			$database = defined( 'DB_NAME' ) ? DB_NAME : '';
+			return 'boc_callback_' . md5( "{$database}|{$wpdb->prefix}|{$order_id}" );
+		}
+
+		/**
+		 * Lock the callbacks for an order, so only one callback is processed at a time.
+		 *
+		 * Uses a MySQL named lock (GET_LOCK). MySQL releases it when the database connection closes, also if PHP stops
+		 * with a fatal error. A shutdown function also releases it, for persistent database connections that stay open.
+		 * The lock must never stop a callback: if the database fails or throws, the callback is processed without a lock.
+		 *
+		 * @param int $order_id - WC Order Id.
+		 * @return bool|null - True when locked, false when another callback still has the lock after the timeout,
+		 *                     null when no lock is used (no order id, or the database does not support named locks). The callback is then processed without a lock as before.
+		 */
+		protected function acquire_callback_lock( $order_id ) {
+			global $wpdb;
+			if ( empty( $order_id ) || ! isset( $wpdb ) ) {
+				return null;
+			}
+			$suppress = null;
+			try {
+				$suppress = $wpdb->suppress_errors( true );
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A database lock can not be cached and has no WordPress API.
+				$result = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $this->get_callback_lock_name( $order_id ), self::CALLBACK_LOCK_TIMEOUT ) );
+			} catch ( Throwable $e ) {
+				// Ex. a database drop-in that throws on errors.
+				$this->boc_log->add( "Callback for order {$order_id} - processed without a lock, the lock failed: {$e->getMessage()}" );
+				return null;
+			} finally {
+				if ( null !== $suppress ) {
+					$wpdb->suppress_errors( $suppress );
+				}
+			}
+			if ( null === $result ) {
+				return null;
+			}
+			if ( '1' !== (string) $result ) {
+				return false;
+			}
+
+			$this->callback_locks[ $order_id ] = true;
+			// Released in the callback. This is only for a fatal error with a persistent database connection.
+			register_shutdown_function(
+				function () use ( $order_id ) {
+					$this->release_callback_lock( $order_id );
+				}
+			);
+			return true;
+		}
+
+		/**
+		 * Release the lock taken with acquire_callback_lock(). Does nothing when this request does not hold the lock.
+		 * Errors are only logged, since the callback is already processed and MySQL releases the lock with the connection.
+		 *
+		 * @param int $order_id - WC Order Id.
+		 * @return void
+		 */
+		protected function release_callback_lock( $order_id ) {
+			global $wpdb;
+			if ( empty( $this->callback_locks[ $order_id ] ) ) {
+				return;
+			}
+			unset( $this->callback_locks[ $order_id ] );
+			if ( ! isset( $wpdb ) ) {
+				return;
+			}
+			$suppress = null;
+			try {
+				$suppress = $wpdb->suppress_errors( true );
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A database lock can not be cached and has no WordPress API.
+				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $this->get_callback_lock_name( $order_id ) ) );
+			} catch ( Throwable $e ) {
+				$this->boc_log->add( "Callback for order {$order_id} - the lock could not be released: {$e->getMessage()}" );
+			} finally {
+				if ( null !== $suppress ) {
+					$wpdb->suppress_errors( $suppress );
+				}
+			}
 		}
 
 		/**
@@ -2515,24 +2631,29 @@ function init_bambora_online_checkout() {
 		}
 
 		/**
-		 * Build the totals: authorized, captured, refunded and left to capture
+		 * Build the totals: authorized (with the surcharge fee it includes), captured, refunded and left to capture
 		 *
 		 * @param object $transaction - Bambora Transaction.
 		 * @param int    $minorunits - MinorUnits.
 		 * @return string
 		 */
 		private function build_payment_totals_html( $transaction, $minorunits ) {
-			$currency_code = $transaction->currency->code;
-			$rows          = array(
-				__( 'Authorized', 'bambora-online-checkout' ) => $transaction->total->authorized,
-				__( 'Captured', 'bambora-online-checkout' )   => $transaction->total->captured,
-				__( 'Refunded', 'bambora-online-checkout' )   => $transaction->total->credited,
+			$currency_code     = $transaction->currency->code;
+			$fee_in_minorunits = isset( $transaction->total->feeamount ) ? (int) $transaction->total->feeamount : 0;
+			$rows              = array(
+				array( __( 'Authorized', 'bambora-online-checkout' ), $transaction->total->authorized, 'boc-row' ),
 			);
+			// The surcharge fee (ex. for Dankort) is included in the authorized amount. It is shown under it, so the merchant can see it.
+			if ( 0 < $fee_in_minorunits ) {
+				$rows[] = array( __( 'Incl. fee', 'bambora-online-checkout' ), $fee_in_minorunits, 'boc-row boc-muted boc-sub' );
+			}
+			$rows[] = array( __( 'Captured', 'bambora-online-checkout' ), $transaction->total->captured, 'boc-row' );
+			$rows[] = array( __( 'Refunded', 'bambora-online-checkout' ), $transaction->total->credited, 'boc-row' );
 
 			$html = '<div class="boc-section">';
-			foreach ( $rows as $label => $amount_in_minorunits ) {
+			foreach ( $rows as list( $label, $amount_in_minorunits, $css_class ) ) {
 				$amount = Bambora_Online_Checkout_Currency::convert_price_from_minorunits( $amount_in_minorunits, $minorunits );
-				$html  .= '<div class="boc-row"><span>' . esc_html( $label ) . '</span><span>' . esc_html( $this->format_amount( $amount, $minorunits, $currency_code ) ) . '</span></div>';
+				$html  .= '<div class="' . esc_attr( $css_class ) . '"><span>' . esc_html( $label ) . '</span><span>' . esc_html( $this->format_amount( $amount, $minorunits, $currency_code ) ) . '</span></div>';
 			}
 			if ( 0 < $transaction->available->capture ) {
 				$available = Bambora_Online_Checkout_Currency::convert_price_from_minorunits( $transaction->available->capture, $minorunits );

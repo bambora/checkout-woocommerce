@@ -3,10 +3,10 @@ Contributors: bambora
 Tags: woocommerce, payment gateway, worldline, bambora, subscriptions
 Requires at least: 6.6
 Tested up to: 7.1.4
-Stable tag: 9.0.1
+Stable tag: 9.1.0
 Requires PHP: 8.2
 WC requires at least: 8.0
-WC tested up to: 11.3.0
+WC tested up to: 11.3.1
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -91,6 +91,9 @@ By using Worldline Online Checkout you won't have to worry about the security of
 <a href="https://developer.bambora.com/europe/shopping-carts/shopping-carts/woocommerce">Click here for more information about **Settings**</a>
 
 == Upgrade Notice ==
+= 9.1.0 =
+Callbacks are only accepted for approved transactions, and callbacks for the same order are processed one at a time. No changes to the settings are needed.
+
 = 9.0.1 =
 Fixes callbacks being rejected with HTTP 400 ("The hash is not the last parameter") when the hosting adds parameters to the callback URL.
 
@@ -98,14 +101,36 @@ Fixes callbacks being rejected with HTTP 400 ("The hash is not the last paramete
 The MD5 key is now required. Configure the same MD5 key in the plugin settings and in the Worldline administration BEFORE you update. Without it the payment method is hidden at checkout and callbacks are rejected. Requires PHP 8.2 or newer.
 
 == Changelog ==
+= 9.1.0 =
+**Security**
+
+* Callbacks are only accepted when the transaction in the Merchant API has the status "approved". Otherwise the callback is rejected and the order is not marked as paid
+* Callbacks for an order that does not exist get the same answer as callbacks with a wrong hash, so the callback no longer shows which orders exist. The reason is still written to the log
+* The hash of a failed callback is no longer written to the log
+
+**Fixes**
+
+* Fixed the surcharge fee and the order note being added twice when Worldline sends the callback twice at the same time. Callbacks for the same order are now processed one at a time
+
+**Improvements**
+
+* The Worldline Online Checkout box on the order page shows the surcharge fee, if any, under the authorized amount
+
+**Compatibility**
+
+* Added support for Woocommerce 11.3.1
+* Added support for Woocommerce Subscriptions 9.5.0
+
 = 9.0.1 =
-Fixes:
+**Fixes**
+
 * Fixed callbacks being rejected with HTTP 400 "The hash is not the last parameter" when the hosting adds parameters to the callback URL (ex. a rewrite rule, a CDN or a redirect). Parameters after the hash are not signed, so they are now ignored instead of rejected and are never used. The ignored parameters are written to the log
 
 = 9.0.0 =
 This is a major release. Please read the breaking changes before updating.
 
-Breaking changes:
+**Breaking changes**
+
 * The MD5 key is now required. Callbacks are rejected when no MD5 key is configured, and the orders are not marked as paid. Configure the same MD5 key in the plugin settings and in the Worldline administration before updating
 * Callbacks are validated against the transaction in the Merchant API (order id, currency and amount)
 * Callbacks with parameters after the hash are rejected
@@ -117,7 +142,8 @@ Breaking changes:
 * An order is put on hold instead of being marked as paid when the authorized amount or currency does not match the order (ex. the cart was changed after the payment window was opened). Developers can turn the check off with the filter bambora_online_checkout_validate_callback_amount
 * Developers: Removed verify_action_nounce() and the GET based admin actions (?bambora_action=...). The actions are now posted to admin-post.php. Changed parameters of create_bambora_address(), get_event_extra() and the meta box callbacks. Replaced build_transaction_log_table() and build_transaction_log_rows() with build_transaction_history_html()
 
-Fixes:
+**Fixes**
+
 * Fixed amounts being one minor unit too low (ex. 19.99 charged as 19.98) with the rounding mode "Round down"
 * Fixed TTD using 0 decimals instead of 2
 * Fixed refunds below 1.00 being rejected
@@ -141,7 +167,8 @@ Fixes:
 * Fixed the payment request status not being updated right after a payment request was created, sent or deleted
 * An incomplete renewal order (missing currency or customer) is no longer sent to Worldline. The order fails with a note that explains why. WooCommerce Subscriptions can save such an order when the database rolls back part of it, ex. on MariaDB 11.6 or newer while another order is saved at the same time
 
-Improvements:
+**Improvements**
+
 * Refreshed the payment method at checkout: a small Worldline logo next to the title, smaller payment logos and the description as a short line underneath
 * Redesigned the Worldline Online Checkout box on the order page to match the WordPress administration, including wallet details and a transaction history timeline
 * Redesigned the payment request box on the order page: the amount and status at the top, a button to copy the payment link, a message over several lines, and a warning for an invalid email address
@@ -158,7 +185,8 @@ Improvements:
 * Developers: Removed Bambora_Online_Checkout_Api::get_checkout_payment_window_url() and get_checkout_payment_window_js_url(). They have not been used since version 4.1.0
 * Developers: The URL of the payment logos is now in Bambora_Online_Checkout_Endpoints::get_payment_logos_endpoint()
 
-Compatibility:
+**Compatibility**
+
 * Added support for WordPress 7.1.4
 * Added support for Woocommerce 11.3.0
 * Added support for Woocommerce Subscriptions 9.4.1
@@ -189,7 +217,7 @@ Compatibility:
 * Set correct status on failed Subscription renewal
 * Added support for WordPress 6.8.3
 * Added support for Woocommerce 10.2.2
-* Added support for Woocommerce Subscriptions 7.9.0 
+* Added support for Woocommerce Subscriptions 7.9.0
 
 = 8.0.2 =
 * Fix user role bug for WC Refund
