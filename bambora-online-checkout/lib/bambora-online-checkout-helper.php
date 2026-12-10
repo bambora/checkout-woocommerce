@@ -15,6 +15,12 @@ class Bambora_Online_Checkout_Helper {
 	const SUCCESS = 'success';
 
 	/**
+	 * The callback answer when the hash is wrong, or when the order does not exist.
+	 * The same answer is used for both, so the callback does not show which orders exist.
+	 */
+	const CALLBACK_VALIDATION_FAILED = 'Validation failed - Please contact Worldline support';
+
+	/**
 	 * Generate Bambora API key
 	 *
 	 * @param string $merchant - Merchant Number.
@@ -259,16 +265,23 @@ class Bambora_Online_Checkout_Helper {
 	 * @param string   $api_key - Bambora API Key for the order.
 	 * @param WC_Order $order - Output WC Order.
 	 * @param object   $transaction - Output transaction from the Merchant API.
-	 * @param string   $message - Output message.
+	 * @param string   $message - Output message, the answer to the callback.
+	 * @param string   $log_message - Output message for the log. Can have more details than $message, ex. that the order does not exist.
 	 * @return bool
 	 * @throws Exception - Throws an Exception if the call to the Merchant API fails.
 	 */
-	public static function validate_bambora_online_checkout_callback( $params, $md5_key, $api_key, &$order, &$transaction, &$message ) {
-		if ( ! self::validate_bambora_online_checkout_callback_params( $params, $md5_key, $order, $message ) ) {
+	public static function validate_bambora_online_checkout_callback( $params, $md5_key, $api_key, &$order, &$transaction, &$message, &$log_message = null ) {
+		$log_message = null;
+		if ( ! self::validate_bambora_online_checkout_callback_params( $params, $md5_key, $order, $message, $log_message ) ) {
+			if ( null === $log_message ) {
+				$log_message = $message;
+			}
 			return false;
 		}
 
-		return self::validate_bambora_online_checkout_callback_transaction( $params, $api_key, $transaction, $message );
+		$valid       = self::validate_bambora_online_checkout_callback_transaction( $params, $api_key, $transaction, $message );
+		$log_message = $message;
+		return $valid;
 	}
 
 	/**
@@ -278,9 +291,10 @@ class Bambora_Online_Checkout_Helper {
 	 * @param string   $md5_key - Bambora MD5 Key.
 	 * @param WC_Order $order - Output WC Order.
 	 * @param string   $message - Output message.
+	 * @param string   $log_message - Output message for the log, when it differs from $message.
 	 * @return bool
 	 */
-	private static function validate_bambora_online_checkout_callback_params( $params, $md5_key, &$order, &$message ) {
+	private static function validate_bambora_online_checkout_callback_params( $params, $md5_key, &$order, &$message, &$log_message ) {
 		if ( empty( $params ) || ! is_array( $params ) ) {
 			$message = 'No GET parameters supplied to the system';
 			return false;
@@ -318,7 +332,9 @@ class Bambora_Online_Checkout_Helper {
 		// Validate woocommerce order!
 		$order = wc_get_order( $params['wcorderid'] );
 		if ( empty( $order ) ) {
-			$message = "Could not find order with WooCommerce Order id {$params['wcorderid']}";
+			// The hash is not checked yet, so the answer is the same as for a wrong hash. Otherwise anyone could find the order ids.
+			$message     = self::CALLBACK_VALIDATION_FAILED;
+			$log_message = "Could not find order with WooCommerce Order id {$params['wcorderid']}";
 			return false;
 		}
 
@@ -342,7 +358,7 @@ class Bambora_Online_Checkout_Helper {
 		}
 		$genstamp = md5( "{$var}{$md5_key}" );
 		if ( ! hash_equals( $genstamp, $params['hash'] ) ) {
-			$message = 'Validation failed - Please contact Worldline support';
+			$message = self::CALLBACK_VALIDATION_FAILED;
 			return false;
 		}
 
@@ -352,6 +368,7 @@ class Bambora_Online_Checkout_Helper {
 	/**
 	 * Get the transaction from the Merchant API and validate that it matches the callback
 	 *
+	 * The transaction must have the status approved (compared in lowercase).
 	 * The callback amount is checked both with and without the surcharge fee,
 	 * since the authorized amount on the transaction includes the fee.
 	 *
@@ -373,8 +390,15 @@ class Bambora_Online_Checkout_Helper {
 		$transaction = $get_transaction_response->transaction;
 
 		// Validate transaction!
-		if ( empty( $transaction->orderid ) || empty( $transaction->currency ) || ! isset( $transaction->total->authorized ) ) {
-			$message = 'The transaction is missing order id, currency or total';
+		if ( empty( $transaction->orderid ) || empty( $transaction->currency ) || empty( $transaction->status ) || ! isset( $transaction->total->authorized ) ) {
+			$message = 'The transaction is missing order id, currency, status or total';
+			return false;
+		}
+
+		// Validate status - only an approved transaction completes the order!
+		$status = is_string( $transaction->status ) ? strtolower( trim( $transaction->status ) ) : '';
+		if ( 'approved' !== $status ) {
+			$message = 'The transaction is not approved (status: ' . ( '' === $status ? 'none' : $status ) . ')';
 			return false;
 		}
 

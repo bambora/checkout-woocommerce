@@ -29,6 +29,11 @@
     font-size: 12px;
 }
 
+/* A part of the amount above, ex. the fee included in the authorized amount. */
+.boc-sub {
+    padding-left: 12px;
+}
+
 .boc-mono {
     font-family: Consolas, Monaco, monospace;
 }

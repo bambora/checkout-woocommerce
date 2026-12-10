@@ -132,6 +132,10 @@ msgstr "Description"
 msgid "Fee"
 msgstr "Fee"
 
+#: bambora-online-checkout.php:2648
+msgid "Incl. fee"
+msgstr "Incl. fee"
+
 #: bambora-online-checkout.php:1381
 #: bambora-online-checkout.php:1765
 msgid "fee"
